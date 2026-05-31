@@ -1,0 +1,141 @@
+Smith-Waterman Acceleration — Build & Run Guide
+================================================
+
+Prerequisites (Apple Silicon / macOS)
+--------------------------------------
+  brew install libomp
+  # Python 3 required for dataset generation
+
+
+1. Baseline (Sequential)
+------------------------
+
+-- Single-pair baseline (reads Q:/D: format, e.g. D1.txt) --
+Build:
+  g++ -O3 -std=c++17 baseline_single.cpp -o base_single
+
+Run:
+  ./base_single D1.txt
+
+-- Multi-pair baseline (reads FASTA, comparable to inter_omp) --
+Build:
+  g++ -O3 -std=c++17 baseline.cpp -o base
+
+Run:
+  ./base datasets/small.fasta
+  ./base datasets/medium.fasta
+  ./base datasets/large.fasta
+
+
+2. Generate Benchmark Datasets
+-------------------------------
+  python3 gen_dataset.py all          # generates all four datasets
+
+Individual datasets:
+  python3 gen_dataset.py small        # 100 pairs, ~100 bp
+  python3 gen_dataset.py medium       #  50 pairs, ~1000 bp
+  python3 gen_dataset.py large        #  10 pairs, ~10000 bp
+  python3 gen_dataset.py mixed        #  80 pairs, 50–5000 bp (varied)
+
+Output files are written to: datasets/
+
+
+3. Inter-Sequence OpenMP (Phase 1)
+------------------------------------
+Build (Apple Silicon — requires Homebrew libomp):
+  clang++ -O3 -std=c++17 \
+    -I/opt/homebrew/opt/libomp/include \
+    -Xpreprocessor -fopenmp \
+    -L/opt/homebrew/opt/libomp/lib -lomp \
+    inter_omp.cpp -o inter_omp
+
+Run (second argument sets thread count; defaults to all available cores):
+  ./inter_omp datasets/small.fasta 4
+  ./inter_omp datasets/medium.fasta 8
+  ./inter_omp datasets/large.fasta 8
+  ./inter_omp datasets/mixed.fasta 4
+
+Speedup comparison across thread counts:
+  for T in 1 2 4 8; do
+    echo "=== $T thread(s) ==="; ./inter_omp datasets/medium.fasta $T
+  done
+
+
+4. Intra-Sequence NEON SIMD — Striped Smith-Waterman (Phase 2)
+---------------------------------------------------------------
+Implements Farrar's striped algorithm using ARM NEON int16x8_t (8 DP cells
+per instruction). Includes cross-lane E correction for full correctness.
+Scores are verified against the scalar baseline; a WARNING is printed on mismatch.
+
+Build (Apple Silicon — clang with -march=native enables NEON automatically):
+  clang++ -O3 -std=c++17 -march=native intra_simd.cpp -o intra_simd
+
+Run:
+  ./intra_simd datasets/small.fasta
+  ./intra_simd datasets/medium.fasta
+  ./intra_simd datasets/large.fasta
+  ./intra_simd datasets/mixed.fasta
+
+Output shows per-pair SIMD fill time vs scalar fill time and aggregate speedup.
+
+
+5. Hybrid — OpenMP + NEON SIMD + Checkpoints (Phase 1+2 combined)
+-----------------------------------------------------------------
+All three levels at once: OpenMP threads over pairs (inter-sequence),
+NEON SIMD fill inside each thread (intra-sequence), and checkpoint-based
+traceback to eliminate the double-fill bottleneck. Length-sorted, dynamic
+scheduled. No shared mutable state between threads.
+
+Arguments: <dataset.fasta> [threads] [K]
+  threads  — number of OpenMP threads (default: all available cores)
+  K        — checkpoint block width in columns (default: 128)
+
+Build (Apple Silicon — requires Homebrew libomp):
+  clang++ -O3 -std=c++17 -march=native \
+    -I/opt/homebrew/opt/libomp/include \
+    -Xpreprocessor -fopenmp \
+    -L/opt/homebrew/opt/libomp/lib -lomp \
+    hybrid_omp_simd.cpp -o hybrid
+
+Run:
+  ./hybrid datasets/small.fasta  4
+  ./hybrid datasets/medium.fasta 8 128
+  ./hybrid datasets/large.fasta  8 128
+  ./hybrid datasets/mixed.fasta  4
+
+Speedup sweep across thread counts:
+  for T in 1 2 4 8; do
+    echo "=== $T thread(s) ==="; ./hybrid datasets/medium.fasta $T 128
+  done
+
+K tuning sweep (use large dataset):
+  for K in 32 64 128 256 512; do
+    echo "=== K=$K ==="; ./hybrid datasets/large.fasta 8 $K | grep "Wall-clock"
+  done
+
+Observed speedups vs sequential baseline (Apple Silicon, 8 threads, K=128):
+  medium (~1000 bp, 50 pairs):  ~6.8×   wall-clock over baseline
+  large  (~10000 bp, 10 pairs): ~4.5×   wall-clock over baseline
+
+
+6. Intra-Sequence SIMD + Checkpoint Traceback
+---------------------------------------------
+Solves the double-fill problem in intra_simd: saves pvH every K columns
+during the SIMD pass. Traceback only re-fills the K-column blocks it
+actually walks through instead of the whole n×m matrix.
+
+Speedup over intra_simd:  medium ~1.5×  large ~1.5×
+Speedup over baseline:    medium ~1.1×  large ~1.3×
+
+Build:
+  clang++ -O3 -std=c++17 -march=native intra_ckpt.cpp -o intra_ckpt
+
+Run:
+  ./intra_ckpt datasets/small.fasta  [K]   (K = block width, default 128)
+  ./intra_ckpt datasets/medium.fasta [K]
+  ./intra_ckpt datasets/large.fasta  [K]
+
+K tuning sweep:
+  for K in 32 64 128 256 512; do
+    echo "=== K=$K ==="; ./intra_ckpt datasets/large.fasta $K | grep "Wall-clock"
+  done
